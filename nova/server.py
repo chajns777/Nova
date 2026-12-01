@@ -430,8 +430,6 @@ class NovaServer(ThreadingHTTPServer):
             time.sleep(1)
             now = time.time()
             if now - prev > 30:
-                # The computer was asleep. Give the window a moment to ping again instead of
-                # treating the gap as "the window closed" and shutting Nova down.
                 if self.last_ping:
                     self.last_ping = now
             prev = now
