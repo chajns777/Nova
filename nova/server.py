@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """Tiny local web server that connects the UI to Nova's brain. Listens on 127.0.0.1 only and
-requires a random per-launch token, so no website can talk to it."""
+requires a random per-launch token (sent as a header or an HttpOnly cookie, never in the URL), so no
+website can talk to it."""
 
 import json
 import mimetypes
@@ -32,6 +33,27 @@ from .llm import LLM_
 from .memory import MEM
 
 TOKEN = secrets.token_urlsafe(24)
+
+BOOT_CODE_TTL = 60
+_boot_codes: dict[str, float] = {}
+_boot_lock = threading.Lock()
+
+
+def make_boot_code(ttl: int = BOOT_CODE_TTL) -> str:
+    code = secrets.token_urlsafe(24)
+    now = time.time()
+    with _boot_lock:
+        for c in [c for c, exp in _boot_codes.items() if exp < now]:
+            del _boot_codes[c]
+        _boot_codes[code] = now + ttl
+    return code
+
+
+def redeem_boot_code(code: str) -> bool:
+    with _boot_lock:
+        expiry = _boot_codes.pop(code, None)
+    return expiry is not None and time.time() < expiry
+
 SETTINGS_TYPES = {"name": str, "speaking_style": str, "model": str, "vision_model": str,
                   "web_enabled": bool, "auto_learn": bool}
 
@@ -132,8 +154,8 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _authed(self, query) -> bool:
-        tok = self.headers.get("X-Nova-Token") or (query.get("t") or [""])[0]
+    def _authed(self) -> bool:
+        tok = self.headers.get("X-Nova-Token") or ""
         if not tok and self.headers.get("Cookie"):
             try:
                 cookie = SimpleCookie()
@@ -166,8 +188,26 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = url.path
         q = parse_qs(url.query)
+        if path == "/boot":
+            code = (q.get("code") or [""])[0]
+            if not redeem_boot_code(code):
+                return self._json({"error": "unauthorised"}, 403)
+            body = (b'<!doctype html><meta charset="utf-8"><title>Nova</title>'
+                    b'<meta http-equiv="refresh" content="0;url=/">'
+                    b'<script>location.replace("/")</script>')
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", f"nova_session={TOKEN}; HttpOnly; SameSite=Strict; Path=/")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path in ("/", "/index.html"):
-            if not self._authed(q):
+            if not self._authed():
                 return self._json({"error": "unauthorised"}, 401)
             with open(os.path.join(UI_DIR, "index.html"), "r", encoding="utf-8") as f:
                 html = f.read()
@@ -175,7 +215,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Set-Cookie", f"nova_session={TOKEN}; HttpOnly; SameSite=Strict; Path=/")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -199,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if not path.startswith("/api/") or not self._authed(q):
+        if not path.startswith("/api/") or not self._authed():
             return self._json({"error": "unauthorised"}, 401)
 
         if path == "/api/state":
@@ -243,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad host"}, 403)
         url = urlparse(self.path)
         q = parse_qs(url.query)
-        if not self._authed(q):
+        if not self._authed():
             return self._json({"error": "unauthorised"}, 401)
         path = url.path
 

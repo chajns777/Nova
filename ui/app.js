@@ -161,7 +161,7 @@
   function fileChip(f, withRemove) {
     const c = el('span', 'fchip' + (f.busy ? ' busy' : '') + (f.bad ? ' bad' : ''));
     const ext = (f.name.split('.').pop() || '').slice(0, 4);
-    c.innerHTML = (f.kind === 'image' && f.id ? `<img src="/api/file/${f.id}?t=${TOKEN}" alt="">` : `<span class="ext">${esc(ext)}</span>`)
+    c.innerHTML = (f.kind === 'image' && f.id ? `<img src="/api/file/${f.id}" alt="">` : `<span class="ext">${esc(ext)}</span>`)
       + `<span class="nm">${esc(f.name)}</span>`;
     if (withRemove) {
       const x = el('button', null, '×'); x.title = 'Remove';
@@ -467,7 +467,7 @@
     if (!f.length) drawerBody.append(el('div', 'empty', 'Drop files or images into the chat. I can read PDFs, Word, Excel, CSV, code, text, images, and more.'));
     f.forEach(x => {
       const d = el('div', 'item click');
-      d.innerHTML = (x.kind === 'image' ? `<img class="th" src="/api/file/${x.id}?t=${TOKEN}" alt="">` : '')
+      d.innerHTML = (x.kind === 'image' ? `<img class="th" src="/api/file/${x.id}" alt="">` : '')
         + `<div class="t"><span class="k">${esc(x.kind)}</span>${esc(x.name)}</div>`;
       d.title = 'Attach again to your next message';
       d.onclick = () => { if (!attachments.find(a => a.id === x.id)) { attachments.push({ ...x }); renderChips(); updateSend(); } closePanel(); input.focus(); };
@@ -520,6 +520,6 @@
     setInterval(() => api('/api/ping', {}).catch(() => { }), 5000);
     api('/api/ping', {}).catch(() => { });
   }
-  window.addEventListener('pagehide', () => navigator.sendBeacon('/api/bye?t=' + TOKEN, '{}'));
+  window.addEventListener('pagehide', () => navigator.sendBeacon('/api/bye', '{}'));
   boot();
 })();

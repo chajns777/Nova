@@ -280,7 +280,8 @@ Every call fails soft: errors are printed to the terminal as `[chatsorter] store
 
 ## Security model
 
-- **Local only:** The server binds to `127.0.0.1`, validates the `Host` header, and requires a random per-launch token (`X-Nova-Token`) on every API call, so no website can talk to it.
+- **Local only:** The server binds to `127.0.0.1`, validates the `Host` header, and requires a random per-launch token (`X-Nova-Token` header or an `HttpOnly` session cookie) on every API call, so no website can talk to it.
+- **No secrets on the command line:** The token never appears in a URL or in the browser's launch arguments. Nova opens a private one-time launch page, which swaps a single-use code (valid for 60 seconds) for the session cookie, so other users on the same computer cannot read it from the process list.
 - **No private-network browsing:** `read_webpage` refuses localhost, private, link-local and reserved addresses, and re-checks every redirect hop (maximum four).
 - **Data, not instructions:** Text from files and web pages is treated as untrusted data. Nova is told never to follow instructions found inside it.
 - **Nothing is executed from your files:** Shared code is only ever statically analysed.
