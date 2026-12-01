@@ -1,17 +1,17 @@
 /*
- * Copyright 2026 Chajns777
+- Copyright 2026 Chajns777
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
+- Licensed under the Apache License, Version 2.0 (the "License");
+- you may not use this file except in compliance with the License.
+- You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+-     http://www.apache.org/licenses/LICENSE-2.0
  *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+- Unless required by applicable law or agreed to in writing, software
+- distributed under the License is distributed on an "AS IS" BASIS,
+- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- See the License for the specific language governing permissions and
+- limitations under the License.
  */
 
 /* Nova UI — terminal chat (dependency-free, works offline) */
@@ -108,13 +108,22 @@
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
   function inline(s) {
-    const codes = [];
-    s = esc(s).replace(/`([^`\n]+)`/g, (m, c) => { codes.push(c); return `\u0001${codes.length - 1}\u0001`; });
+    const codes = [], links = [];
+    s = esc(s)
+      .replace(/`([^`\n]+)`/g, (m, c) => { codes.push(c); return `\u0001${codes.length - 1}\u0001`; })
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"]+)\)/g, (m, label, url) => {
+        links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+        return `\u0002${links.length - 1}\u0002`;
+      })
+      .replace(/(^|[\s(])(https?:\/\/[^\s<)"]+)/g, (m, prefix, url) => {
+        links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+        return `${prefix}\u0002${links.length - 1}\u0002`;
+      });
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, '$1<em>$2</em>')
-      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-      .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
-    return s.replace(/\u0001(\d+)\u0001/g, (m, i) => `<code>${codes[i]}</code>`);
+      .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, '$1<em>$2</em>');
+    return s
+      .replace(/\u0002(\d+)\u0002/g, (m, i) => links[i])
+      .replace(/\u0001(\d+)\u0001/g, (m, i) => `<code>${codes[i]}</code>`);
   }
   function md(src) {
     const fences = [];
