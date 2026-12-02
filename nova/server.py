@@ -20,6 +20,7 @@ import json
 import mimetypes
 import os
 import secrets
+import tempfile
 import threading
 import time
 import ipaddress
@@ -38,6 +39,12 @@ BOOT_CODE_TTL = 60
 _boot_codes: dict[str, float] = {}
 _boot_lock = threading.Lock()
 
+MAX_UPLOAD_BYTES = min(
+    getattr(filelib, "MAX_UPLOAD_BYTES", 300 * 1024 * 1024),
+    300 * 1024 * 1024,
+)
+UPLOAD_CHUNK_SIZE = 64 * 1024
+
 
 def make_boot_code(ttl: int = BOOT_CODE_TTL) -> str:
     code = secrets.token_urlsafe(24)
@@ -54,8 +61,15 @@ def redeem_boot_code(code: str) -> bool:
         expiry = _boot_codes.pop(code, None)
     return expiry is not None and time.time() < expiry
 
-SETTINGS_TYPES = {"name": str, "speaking_style": str, "model": str, "vision_model": str,
-                  "web_enabled": bool, "auto_learn": bool}
+
+SETTINGS_TYPES = {
+    "name": str,
+    "speaking_style": str,
+    "model": str,
+    "vision_model": str,
+    "web_enabled": bool,
+    "auto_learn": bool,
+}
 
 STATIC_ASSETS = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -81,6 +95,7 @@ SAFE_UPLOAD_MIMES = {
     ".webm": "video/webm",
 }
 
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Nova"
     protocol_version = "HTTP/1.0"
@@ -104,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _body(self, limit=1_000_000) -> bytes:
+    def _validate_content_length(self, limit: int) -> int:
         raw = self.headers.get("Content-Length")
         if raw is None:
             raise ValueError("missing content length")
@@ -115,10 +130,41 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("too large")
         if self.headers.get("Transfer-Encoding"):
             raise ValueError("transfer encoding is not supported")
+        return n
+
+    def _body(self, limit=1_000_000) -> bytes:
+        n = self._validate_content_length(limit)
         data = self.rfile.read(n) if n else b""
         if len(data) != n:
             raise ValueError("incomplete request body")
         return data
+
+    def _stream_body_to_temp(self, limit: int) -> tuple[str, int]:
+        """Stream request body directly to a temporary file on disk to avoid RAM exhaustion."""
+        expected = self._validate_content_length(limit)
+        tmp = tempfile.NamedTemporaryFile(prefix="nova_upload_", delete=False)
+        written = 0
+        try:
+            remaining = expected
+            while remaining > 0:
+                chunk = self.rfile.read(min(UPLOAD_CHUNK_SIZE, remaining))
+                if not chunk:
+                    raise ValueError("incomplete request body")
+                written += len(chunk)
+                if written > limit:
+                    raise ValueError("too large")
+                tmp.write(chunk)
+                remaining -= len(chunk)
+            tmp.flush()
+            tmp.close()
+            return tmp.name, written
+        except Exception:
+            tmp.close()
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+            raise
 
     def _read_json(self) -> dict:
         try:
@@ -146,9 +192,16 @@ class Handler(BaseHTTPRequestHandler):
         if origin:
             try:
                 o = urlparse(origin)
-                if (o.scheme != "http" or (o.hostname or "").lower() not in ("127.0.0.1", "localhost")
-                        or o.port != expected_port or o.username or o.password
-                        or o.path not in ("", "/") or o.query or o.fragment):
+                if (
+                    o.scheme != "http"
+                    or (o.hostname or "").lower() not in ("127.0.0.1", "localhost")
+                    or o.port != expected_port
+                    or o.username
+                    or o.password
+                    or o.path not in ("", "/")
+                    or o.query
+                    or o.fragment
+                ):
                     return False
             except ValueError:
                 return False
@@ -192,9 +245,11 @@ class Handler(BaseHTTPRequestHandler):
             code = (q.get("code") or [""])[0]
             if not redeem_boot_code(code):
                 return self._json({"error": "unauthorised"}, 403)
-            body = (b'<!doctype html><meta charset="utf-8"><title>Nova</title>'
-                    b'<meta http-equiv="refresh" content="0;url=/">'
-                    b'<script>location.replace("/")</script>')
+            body = (
+                b'<!doctype html><meta charset="utf-8"><title>Nova</title>'
+                b'<meta http-equiv="refresh" content="0;url=/">'
+                b'<script>location.replace("/")</script>'
+            )
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -244,36 +299,53 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             return self._json(self.state(with_history="history" in q))
         if path == "/api/memory":
-            return self._json({"facts": MEM.data["user_facts"], "notes": MEM.data["notes"][-60:],
-                               "summary": MEM.data.get("summary", "")})
+            return self._json(
+                {
+                    "facts": MEM.data["user_facts"],
+                    "notes": MEM.data["notes"][-60:],
+                    "summary": MEM.data.get("summary", ""),
+                }
+            )
         if path == "/api/skills":
-            return self._json({"builtin": tools.CORE_HELP, "learned": tools.skills_info(),
-                               "backups": tools.list_backups(), "code": tools.read_my_tools()})
+            return self._json(
+                {
+                    "builtin": tools.CORE_HELP,
+                    "learned": tools.skills_info(),
+                    "backups": tools.list_backups(),
+                    "code": tools.read_my_tools(),
+                }
+            )
         if path == "/api/models":
             return self._json({"installed": LLM_.installed()})
         if path == "/api/files":
-            return self._json({"files": [{k: f[k] for k in ("id", "name", "kind", "size")} for f in MEM.data["files"]]})
+            return self._json(
+                {"files": [{k: f[k] for k in ("id", "name", "kind", "size")} for f in MEM.data["files"]]}
+            )
         if path.startswith("/api/file/"):
-            rec = MEM.get_file(unquote(path[len("/api/file/"):]))
+            rec = MEM.get_file(unquote(path[len("/api/file/") :]))
             if not rec:
                 return self._json({"error": "not found"}, 404)
             fp = (rec.get("images") or [rec["path"]])[0] if rec["kind"] == "image" else rec["path"]
             try:
                 fp = filelib._assert_within_upload_dir(fp)
-                with open(fp, "rb") as f:
-                    body = f.read(50 * 1024 * 1024 + 1)
-                if len(body) > 50 * 1024 * 1024:
+                file_size = os.path.getsize(fp)
+                if file_size > 50 * 1024 * 1024:
                     return self._json({"error": "file too large"}, 413)
+                ext = os.path.splitext(fp)[1].lower()
+                content_type = SAFE_UPLOAD_MIMES.get(ext, "application/octet-stream")
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(file_size))
+                self.end_headers()
+                with open(fp, "rb") as f:
+                    while True:
+                        chunk = f.read(UPLOAD_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
             except OSError:
                 return self._json({"error": "gone"}, 404)
-            ext = os.path.splitext(fp)[1].lower()
-            content_type = SAFE_UPLOAD_MIMES.get(ext, "application/octet-stream")
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
             return
         return self._json({"error": "not found"}, 404)
 
@@ -315,21 +387,39 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/upload":
             if not self.server.upload_slots.acquire(blocking=False):
                 return self._json({"error": "another upload is being processed; try again shortly"}, 429)
+            tmp_path = None
             try:
                 name = unquote((q.get("name") or ["file"])[0])[:240]
                 try:
-                    data = self._body(filelib.MAX_UPLOAD_BYTES)
+                    tmp_path, size = self._stream_body_to_temp(MAX_UPLOAD_BYTES)
                 except ValueError as exc:
-                    return self._json({"error": f"Upload rejected: {str(exc)[:160]} (limit {filelib.MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."}, 413)
-                if not data:
+                    return self._json(
+                        {
+                            "error": (
+                                f"Upload rejected: {str(exc)[:160]} "
+                                f"(limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."
+                            )
+                        },
+                        413,
+                    )
+                if size == 0:
                     return self._json({"error": "empty file"}, 400)
                 try:
-                    rec = filelib.ingest(data, name)
+                    if hasattr(filelib, "ingest_path"):
+                        rec = filelib.ingest_path(tmp_path, name)
+                    else:
+                        with open(tmp_path, "rb") as f:
+                            rec = filelib.ingest(f.read(), name)
                     MEM.add_file(rec)
                 except (ValueError, OSError) as exc:
                     return self._json({"error": str(exc)[:240]}, 400)
                 return self._json({k: rec[k] for k in ("id", "name", "kind", "size", "chars", "note", "check")})
             finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
                 self.server.upload_slots.release()
 
         if path == "/api/settings":
@@ -384,14 +474,23 @@ class Handler(BaseHTTPRequestHandler):
     def state(self, with_history: bool = False) -> dict:
         up = LLM_.ping() if LLM_.state in ("offline", "missing", "starting") else True
         return {
-            "name": CONFIG["name"], "model": CONFIG["model"], "vision_model": CONFIG.get("vision_model", ""),
-            "style": CONFIG["speaking_style"], "web_enabled": CONFIG.get("web_enabled", True),
+            "name": CONFIG["name"],
+            "model": CONFIG["model"],
+            "vision_model": CONFIG.get("vision_model", ""),
+            "style": CONFIG["speaking_style"],
+            "web_enabled": CONFIG.get("web_enabled", True),
             "auto_learn": CONFIG.get("auto_learn", True),
-            "status": LLM_.state if up else "offline", "can_see": LLM_.can_see() if up and LLM_.state == "ready" else None,
-            "tps": LLM_.last_stats.get("tps"), "busy": agent.BUSY.is_set(),
-            "history": MEM.ui_history() if with_history else [], "facts": len(MEM.data["user_facts"]), "notes": len(MEM.data["notes"]),
-            "skills": len(tools.LEARNED), "installed": LLM_.installed() if up else [],
-            "chrome": self.server.chrome, "pull": dict(LLM_.pull_state),
+            "status": LLM_.state if up else "offline",
+            "can_see": LLM_.can_see() if up and LLM_.state == "ready" else None,
+            "tps": LLM_.last_stats.get("tps"),
+            "busy": agent.BUSY.is_set(),
+            "history": MEM.ui_history() if with_history else [],
+            "facts": len(MEM.data["user_facts"]),
+            "notes": len(MEM.data["notes"]),
+            "skills": len(tools.LEARNED),
+            "installed": LLM_.installed() if up else [],
+            "chrome": self.server.chrome,
+            "pull": dict(LLM_.pull_state),
         }
 
 
@@ -405,7 +504,7 @@ class NovaServer(ThreadingHTTPServer):
         self.last_ping = None
         self.bye_at = None
         self.chrome = chrome
-        self.upload_slots = threading.BoundedSemaphore(2)
+        self.upload_slots = threading.BoundedSemaphore(1)
         self.request_slots = threading.BoundedSemaphore(32)
 
     def process_request(self, request, client_address):
