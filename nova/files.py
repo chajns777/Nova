@@ -39,6 +39,8 @@ TEXT_EXT = {".txt", ".md", ".markdown", ".log", ".json", ".jsonl", ".yaml", ".ym
             ".ps1", ".sql", ".lua", ".kt", ".swift", ".r", ".tex", ".rtf", ".env", ".gitignore", ".srt", ".vtt"}
 MAX_STORE_CHARS = 2_000_000
 MAX_UPLOAD_BYTES = 2048 * 1024 * 1024
+MAX_PDF_OBJECTS = 10_000
+MAX_PDF_PAGE_CHARS = 100_000
 
 
 def kind_of(name: str) -> str:
@@ -86,6 +88,24 @@ def _assert_within_upload_dir(path: str) -> str:
         raise ValueError("File path is outside the uploads directory.")
     return candidate
 
+
+def _restrict_file_perms(path: str) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _write_private_bytes(path: str, payload: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(payload)
+    _restrict_file_perms(path)
+
+
 def _read_text(path: str) -> str:
     filename = os.path.basename(os.fspath(path))
     if not re.fullmatch(r"[0-9a-f]{32}[\w.\- ()]{0,40}", filename):
@@ -117,30 +137,63 @@ def _read_html(path: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", soup.get_text("\n", strip=True))
 
 
+def _check_pdf_bomb(reader) -> None:
+    xref = getattr(reader, "xref", {}) or {}
+    xref_count = sum(len(table) for table in xref.values())
+    if xref_count > MAX_PDF_OBJECTS:
+        raise ValueError("PDF contains too many internal objects.")
+    checked = 0
+    for table in xref.values():
+        for objnum in table.keys():
+            checked += 1
+            if checked > MAX_PDF_OBJECTS:
+                raise ValueError("PDF contains too many internal objects.")
+            try:
+                obj = reader.get_object(objnum)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and "/Filter" in obj:
+                flt = obj["/Filter"]
+                if isinstance(flt, list) and len(flt) > 2:
+                    raise ValueError("PDF uses deeply nested compression filters.")
+
+
 def _read_pdf(path: str, out_stem: str):
     text, pages, images, note = "", 0, [], ""
     try:
         from pypdf import PdfReader
+        file_size = os.path.getsize(path)
         reader = PdfReader(path)
         if reader.is_encrypted:
             try:
                 reader.decrypt("")
             except Exception:
                 return "", [], "This PDF is password-protected."
+        _check_pdf_bomb(reader)
         pages = len(reader.pages)
-        parts = []
+        parts, total_chars = [], 0
+        max_amplified_chars = max(1_000_000, file_size * MAX_COMPRESSION_RATIO)
         for i, page in enumerate(reader.pages[:250], 1):
             t = (page.extract_text() or "").strip()
+            if len(t) > MAX_PDF_PAGE_CHARS:
+                raise ValueError("PDF page text exceeds safety limit.")
+            total_chars += len(t)
+            if total_chars > max_amplified_chars:
+                raise ValueError("PDF text expansion ratio exceeds safety limit.")
             if t:
                 parts.append(f"--- page {i} ---\n{t}")
-        text = "\n\n".join(parts)
+            if total_chars >= MAX_STORE_CHARS:
+                break
+        text = "\n\n".join(parts)[:MAX_STORE_CHARS]
+    except ValueError:
+        raise
     except Exception as e:
         note = f"Couldn't read the PDF text ({e})."
     if len(text) < 40 * max(1, min(pages, 5)):
         try:
             import fitz
             MAX_PAGE_PX = 2400
-            MAX_PAGE_PIXELS = 4_000_000  # ~12 MB RGB cap per page
+            MAX_PAGE_PIXELS = 4_000_000 
             doc = fitz.open(path)
             try:
                 for i in range(min(3, len(doc))):
@@ -153,8 +206,9 @@ def _read_pdf(path: str, out_stem: str):
                     if scale <= 0:
                         continue
                     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                    p = f"{out_stem}.page{i + 1}.png"
+                    p = _assert_within_upload_dir(f"{out_stem}.page{i + 1}.png")
                     pix.save(p)
+                    _restrict_file_perms(p)
                     images.append(p)
             finally:
                 doc.close()
@@ -171,6 +225,7 @@ def _read_pdf(path: str, out_stem: str):
 MAX_ZIP_ENTRIES = 1000
 MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 100
+
 
 def _check_zip_bomb(path: str):
     if not zipfile.is_zipfile(path):
@@ -248,7 +303,6 @@ def _read_xlsx(path: str) -> str:
         wb.close()
 
 
-
 def _read_csv(path: str) -> str:
     text = _read_text(path)
     delim = "\t" if path.lower().endswith(".tsv") else ","
@@ -302,6 +356,7 @@ def _video_frames(path: str, out_stem: str):
                 frame = cv2.resize(frame, (max(1, int(frame.shape[1] * scale)), max(1, int(frame.shape[0] * scale))))
             p = _assert_within_upload_dir(f"{out_stem}.frame{i + 1}.jpg")
             if cv2.imwrite(p, frame):
+                _restrict_file_perms(p)
                 frames.append(p)
     cap.release()
     dur = f"{total / fps:.0f}s" if fps and total else "unknown length"
@@ -326,6 +381,7 @@ def prepare_image(path: str, out_path: str, max_side: int = 1024) -> str:
             im = im.convert("RGB")
         im.thumbnail((max_side, max_side))
         im.save(out_path, "JPEG", quality=85)
+        _restrict_file_perms(out_path)
         return out_path
     except Exception as exc:
         raise ValueError(f"Image could not be safely decoded: {type(exc).__name__}") from exc
@@ -338,13 +394,17 @@ def ingest(data: bytes, original_name: str) -> dict:
         raise ValueError("Upload exceeds the 50 MB limit.")
     name = safe_name(original_name)
     fid = uuid.uuid4().hex
+    os.makedirs(UPLOAD_DIR, mode=0o700, exist_ok=True)
     upload_root = os.path.realpath(UPLOAD_DIR)
+    try:
+        os.chmod(upload_root, 0o700)
+    except OSError:
+        pass
     stem = os.path.join(upload_root, fid)
     ext = os.path.splitext(name)[1].lower()
     path = _assert_within_upload_dir(f"{stem}{ext}")
     stem = _assert_within_upload_dir(stem)
-    with open(path, "wb") as f:
-        f.write(data)
+    _write_private_bytes(path, bytes(data))
 
     kind = kind_of(name)
     text, images, note = "", [], ""
@@ -381,8 +441,7 @@ def ingest(data: bytes, original_name: str) -> dict:
         check = codecheck.check(text, ext, name)
 
     text_path = _assert_within_upload_dir(f"{stem}.txt")
-    with open(text_path, "w", encoding="utf-8") as f:
-        f.write(text)
+    _write_private_bytes(text_path, text.encode("utf-8"))
     return {"id": fid, "name": name, "kind": kind, "size": len(data), "path": path, "text_path": text_path,
             "images": images, "chars": len(text), "note": note, "check": check, "caption": "", "ts": time.time()}
 
@@ -418,7 +477,7 @@ def best_chunks(text: str, query: str, budget: int = 5000, size: int = 900) -> s
         score = len(q & set(t)) / (len(t) ** 0.5 + 1) if q else 0
         scored.append((score, i))
     chosen, used = set(), 0
-    if chunks:                                
+    if chunks:
         chosen.add(0)
         used += len(chunks[0])
     for score, i in sorted(scored, key=lambda x: -x[0]):
