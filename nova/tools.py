@@ -28,6 +28,7 @@ import re
 import shutil
 import socket
 import time
+import zlib
 
 from urllib.parse import urlparse, parse_qs, unquote, urljoin
 import requests
@@ -41,7 +42,29 @@ from .config import (CONFIG, save_config, LEARNED_FILE, CANDIDATE_FILE, BACKUP_D
 from .llm import LLM_
 from .memory import MEM, tokens
 
-LEARNED = {}  
+LEARNED = {}
+
+MAX_WEB_COMPRESSED_BYTES = 1_000_000
+MAX_WEB_DECOMPRESSED_BYTES = 1_000_000
+
+_PROMPT_CONTROL_RE = re.compile(
+    r"(?:<\|[^|<>]{1,64}\|>|\[/?INST\]|<</?SYS>>|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069])"
+)
+
+UNTRUSTED_OUTPUT_TOOLS = {
+    "web_search",
+    "read_webpage",
+    "read_file",
+    "look_at_image",
+    "check_code",
+    "read_my_tools",
+    "list_files",
+}
+
+
+def _neutralize_prompt_text(text: str) -> str:
+    cleaned = _PROMPT_CONTROL_RE.sub("", str(text))
+    return cleaned.replace("</tool_output>", "&lt;/tool_output&gt;")
 
 
 def _contained_path(root: str, candidate: str) -> str:
@@ -148,8 +171,6 @@ class _PinnedIPAdapter(HTTPAdapter):
             ConnectionCls = PinnedHTTPSConnection
 
         super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
-        # Give THIS pool manager its own pool classes. Assigning ConnectionCls on the shared urllib3
-        # classes would pin every other requests call in the process to this IP as well.
         self.poolmanager.pool_classes_by_scheme = {"http": PinnedHTTPPool, "https": PinnedHTTPSPool}
 
 
@@ -230,11 +251,57 @@ def web_search(query: str) -> str:
     for name, fn in (("ddgs", _search_ddgs), ("duckduckgo", _search_ddg_html), ("wikipedia", _search_wikipedia)):
         results, err = fn(query)
         if results:
-            out = f"[source: {name}]\n" + _fmt(results)
+            out = f"\n" + _fmt(results)
             _search_cache[query.lower()] = (time.time(), out)
             return out
         notes.append(f"{name}: {err or 'no results'}")
     return "SEARCH FAILED (" + " | ".join(notes) + "). Try different, simpler keywords."
+
+
+def _read_bounded_response(res) -> bytes:
+    declared = res.headers.get("content-length")
+    if declared is not None:
+        if not declared.strip().isdigit() or int(declared) > MAX_WEB_COMPRESSED_BYTES:
+            raise ValueError("webpage is larger than the 1 MB reading limit.")
+
+    enc = (res.headers.get("content-encoding") or "").strip().lower()
+    if enc in ("", "identity"):
+        decompressor = None
+    elif enc == "gzip":
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif enc == "deflate":
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+    else:
+        raise ValueError(f"unsupported content-encoding ({enc}).")
+
+    chunks = []
+    compressed_total = 0
+    decompressed_total = 0
+    for raw_chunk in res.raw.stream(8192, decode_content=False):
+        if not raw_chunk:
+            continue
+        compressed_total += len(raw_chunk)
+        if compressed_total > MAX_WEB_COMPRESSED_BYTES:
+            raise ValueError("webpage is larger than the 1 MB reading limit.")
+        if decompressor is None:
+            decompressed_total += len(raw_chunk)
+            if decompressed_total > MAX_WEB_DECOMPRESSED_BYTES:
+                raise ValueError("webpage is larger than the 1 MB reading limit.")
+            chunks.append(raw_chunk)
+        else:
+            remaining = MAX_WEB_DECOMPRESSED_BYTES - decompressed_total + 1
+            out = decompressor.decompress(raw_chunk, max_length=remaining)
+            decompressed_total += len(out)
+            if decompressed_total > MAX_WEB_DECOMPRESSED_BYTES or decompressor.unconsumed_tail:
+                raise ValueError("webpage exceeds the 1 MB decompressed limit.")
+            chunks.append(out)
+    if decompressor is not None:
+        remaining = MAX_WEB_DECOMPRESSED_BYTES - decompressed_total + 1
+        tail = decompressor.flush(remaining)
+        if decompressed_total + len(tail) > MAX_WEB_DECOMPRESSED_BYTES:
+            raise ValueError("webpage exceeds the 1 MB decompressed limit.")
+        chunks.append(tail)
+    return b"".join(chunks)
 
 
 def read_webpage(url: str) -> str:
@@ -246,6 +313,7 @@ def read_webpage(url: str) -> str:
     if not url.startswith(("http://", "https://")):
         return "Error: URL must start with http:// or https://"
     try:
+        req_headers = {**HEADERS, "Accept-Encoding": "gzip, deflate"}
         for _ in range(6):
             pinned_ip = _resolve_public_ip(url)
             if not pinned_ip:
@@ -255,7 +323,7 @@ def read_webpage(url: str) -> str:
                 adapter = _PinnedIPAdapter(pinned_ip, max_retries=0, pool_connections=1, pool_maxsize=1)
                 sess.mount("http://", adapter)
                 sess.mount("https://", adapter)
-                with sess.get(url, headers=HEADERS, timeout=(4, 10), allow_redirects=False,
+                with sess.get(url, headers=req_headers, timeout=(4, 10), allow_redirects=False,
                               stream=True, verify=True) as res:
                     if res.is_redirect or res.is_permanent_redirect:
                         location = res.headers.get("location")
@@ -267,12 +335,7 @@ def read_webpage(url: str) -> str:
                     ctype = res.headers.get("content-type", "").lower()
                     if not any(t in ctype for t in ("html", "text", "json", "xml")):
                         return f"Can't read this kind of content ({ctype or 'unknown'})."
-                    declared = res.headers.get("content-length")
-                    if declared and int(declared) > 1_000_000:
-                        return "Error: webpage is larger than the 1 MB reading limit."
-                    raw_bytes = res.raw.read(1_000_001, decode_content=True)
-                    if len(raw_bytes) > 1_000_000:
-                        return "Error: webpage is larger than the 1 MB reading limit."
+                    raw_bytes = _read_bounded_response(res)
                     encoding = res.encoding or "utf-8"
                     raw = raw_bytes.decode(encoding, errors="replace")
                     if "html" not in ctype:
@@ -285,7 +348,7 @@ def read_webpage(url: str) -> str:
                     text = re.sub(r"\s+", " ", root.get_text(" ", strip=True))
                     return (f"[{title}]\n" if title else "") + (text[:5000] or "The page had no readable text.")
         return "Error: too many redirects."
-    except (requests.RequestException, OSError, ValueError) as e:
+    except (requests.RequestException, OSError, ValueError, zlib.error) as e:
         return f"Error fetching page: {type(e).__name__}: {str(e)[:240]}"
 
 
@@ -645,11 +708,11 @@ CORE_FUNCS = {
 }
 
 GROUPS = {
-    "web": ["web_search", "read_webpage", "save_knowledge"],
-    "learn": ["web_search", "read_webpage", "learn_new_tool", "save_knowledge", "list_my_tools", "read_my_tools"],
+    "web": ["web_search", "read_webpage"],
+    "learn": ["web_search", "read_webpage", "learn_new_tool", "list_my_tools", "read_my_tools"],
     "files": ["create_file", "read_file", "list_files", "check_code"],
     "code": ["check_code", "read_file", "create_file"],
-    "memory": ["remember_fact", "forget_fact"],
+    "memory": ["save_knowledge", "remember_fact", "forget_fact"],
     "style": ["update_style"],
     "image": ["look_at_image"],
     "tools": ["list_my_tools", "read_my_tools"],
@@ -684,22 +747,29 @@ def schemas_for(groups, text: str = "") -> list:
                 names.append(n)
     out = [CORE_SCHEMAS[n] for n in names]
     words = set(tokens(text))
-    # Stored skill source is deliberately not exposed as executable tools.
     return out
 
 
 def execute(name: str, args) -> str:
     if not isinstance(args, dict):
         args = {}
-    fn = CORE_FUNCS.get(name)
+    safe_tool = re.sub(r"[^\w\-]", "_", str(name or ""))[:64]
+    fn = CORE_FUNCS.get(safe_tool)
     if fn is None:
-        return f"Unknown tool '{name}'. {list_my_tools()}"
+        return f"Unknown tool '{safe_tool}'. {list_my_tools()}"
     try:
-        return str(fn(**args))
+        result = _neutralize_prompt_text(str(fn(**args)))
     except TypeError as e:
-        return f"Bad arguments for {name}: {e}"
+        return f"Bad arguments for {safe_tool}: {_neutralize_prompt_text(str(e))[:240]}"
     except Exception as e:
-        return f"Tool '{name}' crashed: {e}"
+        return f"Tool '{safe_tool}' crashed: {_neutralize_prompt_text(type(e).__name__)}"
+    if safe_tool in UNTRUSTED_OUTPUT_TOOLS:
+        return (
+            f'<tool_output tool="{safe_tool}" trust="untrusted_data">\n'
+            f"{result}\n"
+            f"</tool_output>"
+        )
+    return result
 
 
 load_learned_tools()
