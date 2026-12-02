@@ -37,10 +37,22 @@ TEXT_EXT = {".txt", ".md", ".markdown", ".log", ".json", ".jsonl", ".yaml", ".ym
             ".xml", ".html", ".htm", ".css", ".scss", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".vue", ".py",
             ".pyw", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".rb", ".php", ".sh", ".bat",
             ".ps1", ".sql", ".lua", ".kt", ".swift", ".r", ".tex", ".rtf", ".env", ".gitignore", ".srt", ".vtt"}
+KNOWN_EXT = (
+    IMAGE_EXT
+    | AUDIO_EXT
+    | VIDEO_EXT
+    | TEXT_EXT
+    | {".pdf", ".docx", ".xlsx", ".xlsm", ".csv", ".tsv", ".zip"}
+)
+_CANONICAL_EXT = {ext: ext for ext in KNOWN_EXT}
+
 MAX_STORE_CHARS = 2_000_000
 MAX_UPLOAD_BYTES = 2048 * 1024 * 1024
 MAX_PDF_OBJECTS = 10_000
 MAX_PDF_PAGE_CHARS = 100_000
+MAX_ZIP_ENTRIES = 1000
+MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 100
 
 
 def kind_of(name: str) -> str:
@@ -78,9 +90,19 @@ def human_size(n: int) -> str:
         n /= 1024
 
 
-def _assert_within_upload_dir(path: str) -> str:
+def _upload_root_prefix() -> tuple[str, str]:
     root = os.path.realpath(UPLOAD_DIR)
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    return root, prefix
+
+
+def _assert_within_upload_dir(path: str) -> str:
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
     candidate = os.path.realpath(path)
+    if not candidate.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
     try:
         if os.path.commonpath((root, candidate)) != root:
             raise ValueError("File path is outside the uploads directory.")
@@ -90,33 +112,58 @@ def _assert_within_upload_dir(path: str) -> str:
 
 
 def _restrict_file_perms(path: str) -> None:
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
     try:
-        os.chmod(path, 0o600)
+        os.chmod(safe_path, 0o600)
     except OSError:
         pass
 
 
 def _write_private_bytes(path: str, payload: bytes) -> None:
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(safe_path, flags, 0o600)
     with os.fdopen(fd, "wb") as f:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(f.fileno(), 0o600)
+            except OSError:
+                pass
         f.write(payload)
-    _restrict_file_perms(path)
+    if not hasattr(os, "fchmod"):
+        _restrict_file_perms(safe_path)
 
 
 def _read_text(path: str) -> str:
     filename = os.path.basename(os.fspath(path))
     if not re.fullmatch(r"[0-9a-f]{32}[\w.\- ()]{0,40}", filename):
         raise ValueError("Invalid upload filename.")
-    root = os.path.realpath(UPLOAD_DIR)
+    root, root_prefix = _upload_root_prefix()
     safe_path = os.path.join(root, filename)
-    resolved = os.path.realpath(safe_path)
-    if os.path.commonpath((root, resolved)) != root:
-        raise ValueError("File is outside the uploads directory.")
     if os.path.islink(safe_path):
         raise ValueError("Symbolic links are not permitted.")
+    resolved = os.path.realpath(safe_path)
+    if not resolved.startswith(root_prefix):
+        raise ValueError("File is outside the uploads directory.")
+    if os.path.commonpath((root, resolved)) != root:
+        raise ValueError("File is outside the uploads directory.")
     if not os.path.isfile(resolved):
         raise ValueError("Upload is not a regular file.")
     with open(resolved, "rb") as f:
@@ -159,11 +206,22 @@ def _check_pdf_bomb(reader) -> None:
 
 
 def _read_pdf(path: str, out_stem: str):
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+    if not os.path.isfile(safe_path):
+        raise ValueError("Upload is not a regular file.")
+
     text, pages, images, note = "", 0, [], ""
     try:
         from pypdf import PdfReader
-        file_size = os.path.getsize(path)
-        reader = PdfReader(path)
+        file_size = os.path.getsize(safe_path)
+        reader = PdfReader(safe_path)
         if reader.is_encrypted:
             try:
                 reader.decrypt("")
@@ -193,8 +251,8 @@ def _read_pdf(path: str, out_stem: str):
         try:
             import fitz
             MAX_PAGE_PX = 2400
-            MAX_PAGE_PIXELS = 4_000_000 
-            doc = fitz.open(path)
+            MAX_PAGE_PIXELS = 4_000_000
+            doc = fitz.open(safe_path)
             try:
                 for i in range(min(3, len(doc))):
                     page = doc[i]
@@ -206,7 +264,14 @@ def _read_pdf(path: str, out_stem: str):
                     if scale <= 0:
                         continue
                     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                    p = _assert_within_upload_dir(f"{out_stem}.page{i + 1}.png")
+                    raw_page_path = f"{out_stem}.page{i + 1}.png"
+                    if os.path.islink(raw_page_path):
+                        raise ValueError("Symbolic links are not permitted.")
+                    p = os.path.realpath(raw_page_path)
+                    if not p.startswith(root_prefix):
+                        raise ValueError("File path is outside the uploads directory.")
+                    if os.path.commonpath((root, p)) != root:
+                        raise ValueError("File path is outside the uploads directory.")
                     pix.save(p)
                     _restrict_file_perms(p)
                     images.append(p)
@@ -222,16 +287,20 @@ def _read_pdf(path: str, out_stem: str):
     return text, images, note
 
 
-MAX_ZIP_ENTRIES = 1000
-MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
-MAX_COMPRESSION_RATIO = 100
-
-
 def _check_zip_bomb(path: str):
-    if not zipfile.is_zipfile(path):
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
+    if not zipfile.is_zipfile(safe_path):
         raise ValueError("Invalid or corrupted archive.")
     total_uncompressed = 0
-    with zipfile.ZipFile(path, "r") as zf:
+    with zipfile.ZipFile(safe_path, "r") as zf:
         infos = zf.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
             raise ValueError("Archive contains too many entries.")
@@ -251,11 +320,20 @@ def _check_zip_bomb(path: str):
 
 
 def _read_docx(path: str) -> str:
-    _check_zip_bomb(path)
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
+    _check_zip_bomb(safe_path)
     import docx
     from docx.table import Table
     from docx.text.paragraph import Paragraph
-    d = docx.Document(path)
+    d = docx.Document(safe_path)
     out, chars = [], 0
     for child in d.element.body.iterchildren():
         tag = child.tag.rsplit("}", 1)[-1]
@@ -284,9 +362,18 @@ def _read_docx(path: str) -> str:
 
 
 def _read_xlsx(path: str) -> str:
-    _check_zip_bomb(path)
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
+    _check_zip_bomb(safe_path)
     from openpyxl import load_workbook
-    wb = load_workbook(path, read_only=True, data_only=True)
+    wb = load_workbook(safe_path, read_only=True, data_only=True)
     try:
         out = []
         for ws in wb.worksheets[:8]:
@@ -318,13 +405,22 @@ def _read_csv(path: str) -> str:
 
 
 def _transcribe(path: str):
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         return "", "I can't listen to audio yet. Run 'pip install faster-whisper' and I will."
     try:
         model = WhisperModel("base", device="cpu", compute_type="int8")
-        segments, info = model.transcribe(path, vad_filter=True)
+        segments, info = model.transcribe(safe_path, vad_filter=True)
         text = " ".join(s.text.strip() for s in segments)
         return text, f"Transcribed locally ({info.language}, {info.duration:.0f}s)."
     except Exception as e:
@@ -332,11 +428,20 @@ def _transcribe(path: str):
 
 
 def _video_frames(path: str, out_stem: str):
+    if os.path.islink(path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
     try:
         import cv2
     except ImportError:
         return [], "Install opencv (pip install opencv-python-headless) and I can look at video frames."
-    cap = cv2.VideoCapture(path)
+    cap = cv2.VideoCapture(safe_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     fps = cap.get(cv2.CAP_PROP_FPS) or 0
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
@@ -354,7 +459,14 @@ def _video_frames(path: str, out_stem: str):
             if frame.shape[1] * frame.shape[0] > 4_000_000:
                 scale = (4_000_000 / (frame.shape[1] * frame.shape[0])) ** 0.5
                 frame = cv2.resize(frame, (max(1, int(frame.shape[1] * scale)), max(1, int(frame.shape[0] * scale))))
-            p = _assert_within_upload_dir(f"{out_stem}.frame{i + 1}.jpg")
+            raw_frame_path = f"{out_stem}.frame{i + 1}.jpg"
+            if os.path.islink(raw_frame_path):
+                raise ValueError("Symbolic links are not permitted.")
+            p = os.path.realpath(raw_frame_path)
+            if not p.startswith(root_prefix):
+                raise ValueError("File path is outside the uploads directory.")
+            if os.path.commonpath((root, p)) != root:
+                raise ValueError("File path is outside the uploads directory.")
             if cv2.imwrite(p, frame):
                 _restrict_file_perms(p)
                 frames.append(p)
@@ -364,11 +476,21 @@ def _video_frames(path: str, out_stem: str):
 
 
 def prepare_image(path: str, out_path: str, max_side: int = 1024) -> str:
+    if os.path.islink(path) or os.path.islink(out_path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_in = os.path.realpath(path)
+    safe_out = os.path.realpath(out_path)
+    if not safe_in.startswith(root_prefix) or not safe_out.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_in)) != root or os.path.commonpath((root, safe_out)) != root:
+        raise ValueError("File path is outside the uploads directory.")
+
     try:
         from PIL import Image, ImageFile
         Image.MAX_IMAGE_PIXELS = 20_000_000
         ImageFile.LOAD_TRUNCATED_IMAGES = False
-        im = Image.open(path)
+        im = Image.open(safe_in)
         if im.width * im.height > 20_000_000:
             raise ValueError("Image dimensions exceed the 20-megapixel safety limit.")
         im.seek(0)
@@ -380,9 +502,9 @@ def prepare_image(path: str, out_path: str, max_side: int = 1024) -> str:
         else:
             im = im.convert("RGB")
         im.thumbnail((max_side, max_side))
-        im.save(out_path, "JPEG", quality=85)
-        _restrict_file_perms(out_path)
-        return out_path
+        im.save(safe_out, "JPEG", quality=85)
+        _restrict_file_perms(safe_out)
+        return safe_out
     except Exception as exc:
         raise ValueError(f"Image could not be safely decoded: {type(exc).__name__}") from exc
 
@@ -395,15 +517,22 @@ def ingest(data: bytes, original_name: str) -> dict:
     name = safe_name(original_name)
     fid = uuid.uuid4().hex
     os.makedirs(UPLOAD_DIR, mode=0o700, exist_ok=True)
-    upload_root = os.path.realpath(UPLOAD_DIR)
+    upload_root, root_prefix = _upload_root_prefix()
     try:
         os.chmod(upload_root, 0o700)
     except OSError:
         pass
-    stem = os.path.join(upload_root, fid)
-    ext = os.path.splitext(name)[1].lower()
-    path = _assert_within_upload_dir(f"{stem}{ext}")
-    stem = _assert_within_upload_dir(stem)
+
+    raw_ext = os.path.splitext(name)[1].lower()
+    ext = _CANONICAL_EXT.get(raw_ext, ".bin" if raw_ext else "")
+
+    stem = os.path.realpath(os.path.join(upload_root, fid))
+    path = os.path.realpath(os.path.join(upload_root, f"{fid}{ext}"))
+    if not stem.startswith(root_prefix) or not path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((upload_root, stem)) != upload_root or os.path.commonpath((upload_root, path)) != upload_root:
+        raise ValueError("File path is outside the uploads directory.")
+
     _write_private_bytes(path, bytes(data))
 
     kind = kind_of(name)
@@ -440,16 +569,26 @@ def ingest(data: bytes, original_name: str) -> dict:
         from . import codecheck
         check = codecheck.check(text, ext, name)
 
-    text_path = _assert_within_upload_dir(f"{stem}.txt")
+    text_path = os.path.realpath(f"{stem}.txt")
+    if not text_path.startswith(root_prefix) or os.path.commonpath((upload_root, text_path)) != upload_root:
+        raise ValueError("File path is outside the uploads directory.")
     _write_private_bytes(text_path, text.encode("utf-8"))
     return {"id": fid, "name": name, "kind": kind, "size": len(data), "path": path, "text_path": text_path,
             "images": images, "chars": len(text), "note": note, "check": check, "caption": "", "ts": time.time()}
 
 
 def full_text(rec: dict) -> str:
+    raw_path = rec["text_path"]
+    if os.path.islink(raw_path):
+        raise ValueError("Symbolic links are not permitted.")
+    root, root_prefix = _upload_root_prefix()
+    safe_path = os.path.realpath(raw_path)
+    if not safe_path.startswith(root_prefix):
+        raise ValueError("File path is outside the uploads directory.")
+    if os.path.commonpath((root, safe_path)) != root:
+        raise ValueError("File path is outside the uploads directory.")
     try:
-        path = _assert_within_upload_dir(rec["text_path"])
-        with open(path, "r", encoding="utf-8") as f:
+        with open(safe_path, "r", encoding="utf-8") as f:
             return f.read(MAX_STORE_CHARS)
     except OSError:
         return ""
@@ -488,3 +627,4 @@ def best_chunks(text: str, query: str, budget: int = 5000, size: int = 900) -> s
         chosen.add(i)
         used += len(chunks[i])
     return "\n[...]\n".join(chunks[i].strip() for i in sorted(chosen))
+            
